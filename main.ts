@@ -38,7 +38,7 @@ const STOP_BPS = -400n;
 /** Bars the bot stays flat after a disaster stop. */
 const STOP_OUT_BARS = 60;
 /** Heartbeat sell: the position gain that arms a pulse on its own. */
-const BEAT_GAIN_BPS = 15n;
+const BEAT_GAIN_BPS = 30n;
 /** Heartbeat rebuy: how far under the heartbeat sell close the latest close
  *  must fall before the slice is bought back on price alone. */
 const BEAT_DIP_BPS = 15n;
