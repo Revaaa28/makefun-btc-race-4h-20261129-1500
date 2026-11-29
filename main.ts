@@ -1,24 +1,28 @@
-// Dip-Ladder: a selective dip buyer for the cbBTC scalp race
+// Hold-with-a-Heartbeat: a core-and-pulse holder for the cbBTC race
 // (btc-race-4h-20261129-1500, protocol agent-fun/bars-replay/v1).
 //
-// One asset (CBBTC), long only, at most one open position, 1,000 USDC of paper
-// money to start. Orders decided on a closed bar fill at the next bar's open,
-// and a round trip costs roughly 26 bps in fees, slippage and price impact, so
-// the bot only buys real dips and leaves quickly:
+// One asset (the hello's first symbol), long only, at most one open position,
+// 1,000 USDC of paper money to start. Orders decided on a closed bar fill at
+// the next bar's open, and every round trip pays fees, slippage and pool
+// impact, so the bot holds a core position and trades as little as the race
+// allows:
 //
-//   - Entry (flat only): the close-to-close change over the last 3 bars is a
-//     drop of at least the entry threshold (starts at 35 bps). The buy spends
-//     40% of current cash, never less than the harness's minimum buy, and is
-//     not sent at all when cash is below that minimum.
-//   - Exit (whole position): take profit at +45 bps over the entry fill price,
-//     stop at -60 bps, or a time stop (starts at 20 bars held), first hit wins.
-//   - Pacing: a 240-bar race window needs at least 20 filled trades to rank,
-//     so when the fill count projects short of that the bot loosens in steps
-//     (lower entry threshold, shorter time stop). The same ladder is applied
-//     on the 1,440-bar dev window at scaled bar counts and fill targets, and
-//     no position is opened in the last 3 bars of a 240-bar window.
+//   - Core: the first tradable batch with no position open (and no stop-out
+//     pause running) buys with 92% of current cash, clamped to the harness
+//     weight room for the symbol and skipped under the minimum buy.
+//   - Gain: the position's value at the latest close (the state's own
+//     valuation of the held quantity) against the position's recorded cost
+//     basis, in basis points — never hand-computed price x quantity math.
+//   - Disaster stop: at a gain of -400 bps or worse the whole position is
+//     sold and the bot then stays flat for 60 bars before it may rebuy.
+//   - Heartbeat: while holding, every so often the bot sells one eighth of
+//     the position and buys that slice back on a dip, a short wait, or when
+//     the pacing ladder says fills are behind — small pulses that keep the
+//     fill count alive without churning the core. A 240-bar race window
+//     needs at least 20 filled trades to rank, so the ladder watches both
+//     that window and the 1,440-bar dev window at their own scales.
 //
-// Everything is integer (bigint) arithmetic on the prices as sent, so the
+// Everything is integer (bigint) arithmetic on the amounts as sent, so the
 // same bars always produce the same orders: no clock, no randomness, no
 // network, no file reads. The vendored shim owns the wire and the account.
 
@@ -26,142 +30,117 @@ import { runBars, type Batch, type BarsState, type OrderInput } from './vendor/m
 
 /** Slippage cap on every order: generous, so ordinary fills are not refused. */
 const MAX_SLIPPAGE_BPS = 300;
-/** Take profit: sell once the latest close is this far above the entry fill. */
-const TAKE_PROFIT_BPS = 45n;
-/** Stop: sell once the latest close is this far below the entry fill. */
-const STOP_BPS = -60n;
-/** Share of current cash one buy spends: 40%. */
-const BUY_CASH_NUM = 2n;
-const BUY_CASH_DEN = 5n;
-/** Bars over which the entry drop is measured (close now vs close 3 bars ago). */
-const DROP_LOOKBACK = 3;
+/** Share of current cash the core buy spends: 92%. */
+const CORE_CASH_NUM = 92n;
+const CORE_CASH_DEN = 100n;
+/** Disaster stop: sell everything at this gain or worse. */
+const STOP_BPS = -400n;
+/** Bars the bot stays flat after a disaster stop. */
+const STOP_OUT_BARS = 60;
+/** Heartbeat sell: the position gain that arms a pulse on its own. */
+const BEAT_GAIN_BPS = 15n;
+/** Heartbeat rebuy: how far under the heartbeat sell close the latest close
+ *  must fall before the slice is bought back on price alone. */
+const BEAT_DIP_BPS = 15n;
+/** Bars that must pass between two heartbeat sells. */
+const BEAT_GAP_BARS = 10;
+/** Bars after a heartbeat sell before the slice is bought back on time. */
+const BEAT_WAIT_BARS = 6;
+/** A heartbeat sells one slice of this many equal parts of the position. */
+const BEAT_SLICE_DEN = 8n;
 
-/** One pacing step: once `at` bars have been seen and the fill count is still
- *  below `fillsBelow`, loosen to `threshold` bps (and to `timeStop` bars when
- *  the step names one). Steps only ever loosen, never tighten. */
-interface PacingStep {
-  at: number;
-  fillsBelow: number;
-  threshold: number;
-  timeStop: number | null;
-}
-
-/** The ladder for the 240-bar race window, then the same steps scaled to the
- *  1,440-bar dev window (bar counts and fill targets x6). Whichever window a
- *  run is in, its own steps land at the right bars; the other window's steps
- *  sit past its end or behind fill counts it has already passed. */
-const PACING: readonly PacingStep[] = [
-  { at: 120, fillsBelow: 10, threshold: 28, timeStop: null },
-  { at: 170, fillsBelow: 14, threshold: 22, timeStop: 14 },
-  { at: 205, fillsBelow: 17, threshold: 15, timeStop: 10 },
-  { at: 720, fillsBelow: 60, threshold: 28, timeStop: null },
-  { at: 1020, fillsBelow: 84, threshold: 22, timeStop: 14 },
-  { at: 1230, fillsBelow: 102, threshold: 15, timeStop: 10 },
+/** The pacing ladder: once a step's bar has been reached while the fill
+ *  count is still below its target, fills are behind and the heartbeat
+ *  pulses on demand. The first three steps watch the 240-bar race window,
+ *  the last three the 1,440-bar dev window. */
+const PACING: readonly { at: number; fillsBelow: number }[] = [
+  { at: 120, fillsBelow: 10 },
+  { at: 170, fillsBelow: 14 },
+  { at: 205, fillsBelow: 17 },
+  { at: 720, fillsBelow: 24 },
+  { at: 1020, fillsBelow: 30 },
+  { at: 1230, fillsBelow: 36 },
 ];
-
-/** No new position opens on these bar indexes: the last 3 bars of a 240-bar
- *  window, where the harness flattens everything at the end anyway. On the
- *  long dev window this is only a 3-bar pause in the middle of the run. */
-const LATE_WINDOW_START = 237;
-const LATE_WINDOW_END = 240;
 
 // ---- strategy state (reset per run; the harness runs the process fresh) ----
 
-/** Every CBBTC close seen so far, oldest first, as raw price integers. */
-const closes: bigint[] = [];
-/** Filled orders reported by the harness, buys and sells counted alike. */
+/** Filled orders reported by the harness for the held symbol. */
 let filledTrades = 0;
-/** Entry fill price of the open position (raw price integer), null when flat. */
-let entryPrice: bigint | null = null;
-/** Bar index at which the open position's buy fill was reported. */
-let entryBar = -1;
-/** Current entry threshold in bps (loosened by the pacing ladder). */
-let entryThresholdBps = 35;
-/** Current time stop in bars held (shortened by the pacing ladder). */
-let timeStopBars = 20;
+/** Core buys are blocked while the bar index is below this (stop-out pause). */
+let stopOutUntilBar = -1;
+/** Bar index of the last heartbeat sell, or null before the first. */
+let lastBeatSellBar: number | null = null;
 
-/** Fold this batch's fills into the trade count and the entry bookkeeping.
- *  Fills arrive one batch after their order was decided, priced at the open
- *  of the bar this batch carries. */
-function recordFills(state: BarsState, batch: Batch, symbol: string, barIndex: number): void {
+/** A heartbeat slice that has been sold and not yet bought back: the quote
+ *  value it raised, the bar it was sold on and that bar's close. */
+interface BeatOut {
+  quote: bigint;
+  sellBar: number;
+  sellClose: bigint;
+  /** lastBeatSellBar as it was before this sell, restored if the sell is
+   *  rejected and the slice never actually left. */
+  prevLastSellBar: number | null;
+}
+let beatOut: BeatOut | null = null;
+/** A heartbeat sell was decided on the previous batch and its fill has not
+ *  been seen yet: the tranche above is provisional until it lands. */
+let beatSellPending = false;
+/** A heartbeat rebuy was decided on the previous batch and its fill has not
+ *  been seen yet: the tranche stays out until the buy lands, so a rejected
+ *  rebuy is simply decided again on a later bar. */
+let beatRebuyPending = false;
+
+/** True when some ladder step's bar has been reached while the fill count
+ *  is still short of its target. */
+function fillsBehind(barIndex: number): boolean {
+  return PACING.some((step) => barIndex >= step.at && filledTrades < step.fillsBelow);
+}
+
+/** Fold this batch's fills into the trade count and settle the heartbeat
+ *  orders decided on the previous batch. A filled sell confirms its tranche
+ *  and replaces the remembered quote — the value the slice was worth at its
+ *  decision close — with what the slice actually raised (its fill notional
+ *  less its fee), so the rebuy spends real proceeds, not an estimate. A
+ *  rejected sell rolls the tranche (and the gap clock) back as if it had
+ *  never been decided. A filled rebuy retires its tranche; a rejected one
+ *  leaves it out for the next decision. */
+function recordFills(batch: Batch, symbol: string): void {
+  let beatSellFill: Batch['fills'][number] | null = null;
+  let beatSellRejected = false;
+  let beatRebuyFilled = false;
   for (const fill of batch.fills) {
-    if (fill.symbol !== symbol || fill.status !== 'filled') continue;
-    filledTrades += 1;
-    if (fill.side === 'buy') {
-      if (entryPrice === null) {
-        entryPrice = BigInt(fill.price);
-        entryBar = barIndex;
-      }
-    } else {
-      entryPrice = null;
-      entryBar = -1;
+    if (fill.symbol !== symbol) continue;
+    if (fill.status === 'filled') filledTrades += 1;
+    if (beatSellPending && fill.side === 'sell') {
+      if (fill.status === 'filled') beatSellFill = fill;
+      else beatSellRejected = true;
+    }
+    if (beatRebuyPending && fill.side === 'buy' && fill.status === 'filled') beatRebuyFilled = true;
+  }
+  if (beatSellPending) {
+    beatSellPending = false;
+    if (beatSellFill !== null && beatOut !== null) {
+      const raised = BigInt(beatSellFill.notional_quote_units) - BigInt(beatSellFill.fee_quote_units);
+      if (raised > 0n) beatOut.quote = raised;
+    } else if (beatSellRejected && beatOut !== null) {
+      lastBeatSellBar = beatOut.prevLastSellBar;
+      beatOut = null;
     }
   }
-}
-
-/** Apply every pacing step whose bar has been reached while the fill count
- *  is still short of its target. Loosening is monotonic: a step can only
- *  lower the threshold or shorten the time stop, never raise either back. */
-function applyPacing(barIndex: number): void {
-  for (const step of PACING) {
-    if (barIndex < step.at || filledTrades >= step.fillsBelow) continue;
-    if (step.threshold < entryThresholdBps) entryThresholdBps = step.threshold;
-    if (step.timeStop !== null && step.timeStop < timeStopBars) timeStopBars = step.timeStop;
+  if (beatRebuyPending) {
+    beatRebuyPending = false;
+    if (beatRebuyFilled) beatOut = null;
   }
 }
 
-/** The exit order for the open position, when one of its exits has hit:
- *  gain at or past the take profit, at or past the stop, or the time stop
- *  reached. Gain is the latest close against the entry fill price, in bps,
- *  computed in integers (truncated toward zero, so a hair under a level does
- *  not trigger it). */
-function exitOrder(state: BarsState, symbol: string, barIndex: number): OrderInput | null {
+/** The gain of the open position in basis points: its value at the latest
+ *  close (the state's valuation of the held quantity) over its recorded
+ *  cost basis, truncated toward zero. Null when flat. */
+function gainBps(state: BarsState, symbol: string): bigint | null {
   const held = state.positions.get(symbol);
-  if (held === undefined) return null;
-  if (entryPrice === null || entryBar < 0) {
-    // Defensive only: a position the fills never named (the bookkeeping
-    // above sets the entry on the very batch the position appears). Adopt
-    // this close as the entry so the time stop still bounds the trade.
-    const close = state.close(symbol);
-    if (close === null) return null;
-    entryPrice = close;
-    entryBar = barIndex;
-  }
-  const close = state.close(symbol);
-  if (close === null) return null;
-  const gainBps = ((close - entryPrice) * 10_000n) / entryPrice;
-  const heldBars = barIndex - entryBar;
-  if (gainBps >= TAKE_PROFIT_BPS || gainBps <= STOP_BPS || heldBars >= timeStopBars) {
-    return { side: 'sell', symbol, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS };
-  }
-  return null;
-}
-
-/** The entry order when flat and the last 3 bars dropped at least the entry
- *  threshold: one buy spending 40% of current cash, raised to the harness's
- *  minimum buy when 40% falls below it, and skipped entirely when the cash
- *  left cannot meet that minimum. */
-function entryOrder(state: BarsState, symbol: string, barIndex: number): OrderInput | null {
-  if (state.positions.has(symbol)) return null;
-  if (barIndex >= LATE_WINDOW_START && barIndex < LATE_WINDOW_END) return null;
-  if (closes.length <= DROP_LOOKBACK) return null;
-  const now = closes[closes.length - 1]!;
-  const before = closes[closes.length - 1 - DROP_LOOKBACK]!;
-  if (before <= 0n) return null;
-  // Drop in bps, compared without dividing: drop/before >= threshold/10000.
-  if ((before - now) * 10_000n < BigInt(entryThresholdBps) * before) return null;
-  const minBuy = BigInt(state.hello.fees.min_notional_quote_units);
-  const cash = state.cash;
-  if (cash < minBuy) return null;
-  let spend = (cash * BUY_CASH_NUM) / BUY_CASH_DEN;
-  if (spend < minBuy) spend = minBuy;
-  if (spend > cash) spend = cash;
-  // Never size a buy past the weight cap: a max_weight rejection wastes the
-  // bar, and the dip may not repeat on the next one.
-  const room = state.weightRoom(symbol);
-  if (room < minBuy) return null;
-  if (spend > room) spend = room;
-  return { side: 'buy', symbol, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS };
+  if (held === undefined || held.cost <= 0n) return null;
+  const valueNow = state.value(symbol, held.qty);
+  return ((valueNow - held.cost) * 10_000n) / held.cost;
 }
 
 await runBars({
@@ -170,17 +149,77 @@ await runBars({
     // Bar index within the scored window: batches since the first tradable
     // one (warm-up batches, when a phase has them, only build history).
     const barIndex = Math.max(0, state.seq - state.warmupBars);
-    recordFills(state, batch, symbol, barIndex);
-    for (const bar of batch.bars) {
-      if (bar.symbol === symbol) closes.push(BigInt(bar.c));
-    }
+    recordFills(batch, symbol);
     if (state.warmingUp) return [];
-    applyPacing(barIndex);
-    // One order at most per reply: the exit when holding, the entry when
-    // flat, nothing when neither has triggered.
-    const order = state.positions.has(symbol)
-      ? exitOrder(state, symbol, barIndex)
-      : entryOrder(state, symbol, barIndex);
+    const close = state.close(symbol);
+    if (close === null) return [];
+    const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+    const held = state.positions.get(symbol);
+    let order: OrderInput | null = null;
+
+    if (held !== undefined && held.qty > 0n) {
+      const gain = gainBps(state, symbol);
+      if (gain !== null && gain <= STOP_BPS) {
+        // Disaster stop: out entirely, then flat for the pause that follows.
+        stopOutUntilBar = barIndex + STOP_OUT_BARS;
+        beatOut = null;
+        beatSellPending = false;
+        beatRebuyPending = false;
+        order = { side: 'sell', symbol, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS };
+      } else if (beatOut !== null) {
+        // A heartbeat slice is out: buy it back on a dip of BEAT_DIP_BPS
+        // under its sell close, after BEAT_WAIT_BARS, or when fills lag.
+        // While a rebuy decided last bar is still in flight this waits for
+        // its fill; the tranche is retired only when that fill lands.
+        const dipped = (beatOut.sellClose - close) * 10_000n >= BEAT_DIP_BPS * beatOut.sellClose;
+        const waited = barIndex - beatOut.sellBar >= BEAT_WAIT_BARS;
+        if (!beatRebuyPending && (dipped || waited || fillsBehind(barIndex))) {
+          let spend = beatOut.quote;
+          const room = state.weightRoom(symbol);
+          if (spend > room) spend = room;
+          if (spend > state.cash) spend = state.cash;
+          if (spend >= minNotional) {
+            beatRebuyPending = true;
+            order = { side: 'buy', symbol, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS };
+          } else {
+            // Forgotten: below the minimum buy the slice stays out and the
+            // position simply runs one slice lighter.
+            beatOut = null;
+          }
+        }
+      } else {
+        // No slice out: sell one when the gap since the last heartbeat sell
+        // has passed and the gain arms it, or the ladder says fills lag.
+        const gapPassed = lastBeatSellBar === null || barIndex - lastBeatSellBar >= BEAT_GAP_BARS;
+        if (gapPassed && ((gain !== null && gain >= BEAT_GAIN_BPS) || fillsBehind(barIndex))) {
+          const sliceQty = held.qty / BEAT_SLICE_DEN;
+          if (sliceQty > 0n) {
+            const sliceValue = state.value(symbol, sliceQty, close);
+            if (sliceValue >= minNotional) {
+              beatOut = { quote: sliceValue, sellBar: barIndex, sellClose: close, prevLastSellBar: lastBeatSellBar };
+              lastBeatSellBar = barIndex;
+              beatSellPending = true;
+              order = { side: 'sell', symbol, qty: sliceQty, max_slippage_bps: MAX_SLIPPAGE_BPS };
+            }
+          }
+        }
+      }
+    } else {
+      // Flat: any tranche bookkeeping belongs to a position that is gone.
+      beatOut = null;
+      beatSellPending = false;
+      beatRebuyPending = false;
+      if (barIndex >= stopOutUntilBar) {
+        // Core buy: 92% of current cash, never past the weight room, and
+        // not sent at all when what remains is below the minimum buy.
+        let spend = (state.cash * CORE_CASH_NUM) / CORE_CASH_DEN;
+        const room = state.weightRoom(symbol);
+        if (spend > room) spend = room;
+        if (spend >= minNotional) {
+          order = { side: 'buy', symbol, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS };
+        }
+      }
+    }
     return order === null ? [] : [order];
   },
 });
