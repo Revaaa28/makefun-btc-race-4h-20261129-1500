@@ -156,6 +156,11 @@ function entryOrder(state: BarsState, symbol: string, barIndex: number): OrderIn
   let spend = (cash * BUY_CASH_NUM) / BUY_CASH_DEN;
   if (spend < minBuy) spend = minBuy;
   if (spend > cash) spend = cash;
+  // Never size a buy past the weight cap: a max_weight rejection wastes the
+  // bar, and the dip may not repeat on the next one.
+  const room = state.weightRoom(symbol);
+  if (room < minBuy) return null;
+  if (spend > room) spend = room;
   return { side: 'buy', symbol, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS };
 }
 
@@ -171,8 +176,11 @@ await runBars({
     }
     if (state.warmingUp) return [];
     applyPacing(barIndex);
-    return [exitOrder(state, symbol, barIndex) ?? entryOrder(state, symbol, barIndex)].filter(
-      (o): o is OrderInput => o !== null,
-    );
+    // One order at most per reply: the exit when holding, the entry when
+    // flat, nothing when neither has triggered.
+    const order = state.positions.has(symbol)
+      ? exitOrder(state, symbol, barIndex)
+      : entryOrder(state, symbol, barIndex);
+    return order === null ? [] : [order];
   },
 });
